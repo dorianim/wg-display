@@ -1,4 +1,4 @@
-import datetime, os, uvicorn, locale, requests, icalendar, recurring_ical_events
+import datetime, hmac, os, uvicorn, locale, requests, icalendar, recurring_ical_events
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
@@ -13,6 +13,10 @@ CALENDAR_URL = os.environ["CALENDAR_URL"]
 
 # Authorization token used for the display
 AUTHORIZATION_TOKEN = os.environ["AUTHORIZATION_TOKEN"]
+
+# Share token for the calendar feed, passed as a query parameter because
+# calendar apps cannot send an Authorization header
+CALENDAR_TOKEN = os.environ["CALENDAR_TOKEN"]
 
 TOBIS_KOCHBUCH_URL = os.environ.get("TOBIS_KOCHBUCH_URL", None)
 
@@ -244,13 +248,13 @@ def create_alarm(
 
 
 @app.get("/events/reminder.ics")
-def events_ical(
-    _: Annotated[str, Depends(tokenScheme)],
-    name: str | None = None,
-) -> Response:
+def events_ical(token: str, name: str | None = None) -> Response:
     """Calendar feed with a reminder one day before each event.
 
     If name is given, only events assigned to that person are included."""
+    if not hmac.compare_digest(token.encode(), CALENDAR_TOKEN.encode()):
+        raise HTTPException(status_code=403, detail="Invalid token.")
+
     now = datetime.datetime.now().astimezone()
     events = get_calendar_events(
         now - datetime.timedelta(days=7), now + datetime.timedelta(days=60)
