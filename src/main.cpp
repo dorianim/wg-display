@@ -167,7 +167,11 @@ void drawSleepScreen(String events[MAX_EVENT_COUNT], String mealPlannedToday,
 
   if (events[0].length() == 0)
   {
-    display.drawBitmap((display.width() - 120) / 2, baseY + 10, PENGUIN_IMAGE, 120, 120, GxEPD_BLACK);
+    int16_t y = baseY + 10;
+    // if the mealPlannedToday is shown, move the penguin down a bit to make room for it
+    if (mealPlannedToday.length() > 0)
+      y += 20;
+    display.drawBitmap((display.width() - 120) / 2, y, PENGUIN_IMAGE, 120, 120, GxEPD_BLACK);
   }
 
   baseY += h / 2 + 20;
@@ -258,8 +262,11 @@ void resetTodayCountsIfDayIsOver()
 
   resetTodayCounts();
 
-  // go back by whole days, so that the next midnight is at MIDNIGHT again
-  setClock(now - ((now - MIDNIGHT) / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY);
+  // Keep the time of day, but move the clock back into the day before MIDNIGHT,
+  // so that the next midnight is at MIDNIGHT again. Using the remainder also
+  // handles waking up after more than one midnight has passed.
+  int64_t secondsSinceMidnight = (now - MIDNIGHT) % SECONDS_PER_DAY;
+  setClock(MIDNIGHT - (SECONDS_PER_DAY - secondsSinceMidnight));
 }
 
 void syncClock(uint64_t secondsUntilMidnight)
