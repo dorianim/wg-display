@@ -1,24 +1,15 @@
-import datetime, os, uvicorn, locale, ics, requests
+import datetime, os, uvicorn, locale, requests, icalendar, recurring_ical_events
 from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import Annotated, Tuple, List
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from google.oauth2 import service_account
 from dotenv import load_dotenv
 
 load_dotenv()
 
 app = FastAPI(swagger_ui_parameters={"persistAuthorization": True})
 
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/calendar",
-]
-SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
-CALENDAR_ID = os.environ["CALENDAR_ID"]
-SERVICE_ACCOUNT_FILE = os.environ.get("SERVICE_ACCOUNT_FILE", "secrets/service.json")
+CALENDAR_URL = os.environ["CALENDAR_URL"]
 
 # Authorization token used for the display
 AUTHORIZATION_TOKEN = os.environ["AUTHORIZATION_TOKEN"]
@@ -58,11 +49,6 @@ class TokenAuthenticationScheme(HTTPBearer):
 
 
 tokenScheme = TokenAuthenticationScheme()
-googleCredentials = service_account.Credentials.from_service_account_file(
-    SERVICE_ACCOUNT_FILE, scopes=SCOPES
-)
-googleSheets = build("sheets", "v4", credentials=googleCredentials).spreadsheets()
-googleCalendar = build("calendar", "v3", credentials=googleCredentials).events()
 
 locale.setlocale(locale.LC_TIME, "de_DE.UTF-8")
 
@@ -70,25 +56,6 @@ locale.setlocale(locale.LC_TIME, "de_DE.UTF-8")
 @app.get("/")
 def read_root():
     return "WG-API v1.1.0"
-
-
-@app.get("/mealcount")
-def read_mealcount(
-    _: Annotated[str, Depends(tokenScheme)],
-) -> Tuple[int, int, int, int]:
-    result = (
-        googleSheets.values().get(spreadsheetId=SPREADSHEET_ID, range="C3:F3").execute()
-    )
-    values = result.get("values", [])
-    return (int(values[0][0]), int(values[0][1]), int(values[0][2]), int(values[0][3]))
-
-
-def get_mealcount_names_google_sheets() -> Tuple[str, str, str, str]:
-    result = (
-        googleSheets.values().get(spreadsheetId=SPREADSHEET_ID, range="C2:F2").execute()
-    )
-    values = result.get("values", [])
-    return (values[0][0], values[0][1], values[0][2], values[0][3])
 
 
 def get_mealcount_names(
@@ -180,7 +147,7 @@ def read_mealcount_names(
 ) -> Tuple[str, str, str, str]:
     try:
         return get_mealcount_names()
-    except HttpError as e:
+    except requests.RequestException:
         raise HTTPException(status_code=400, detail="Error")
 
 
@@ -191,37 +158,14 @@ def update_mealcount(
     if len(to_insert) != 4 or any(not isinstance(x, int) for x in to_insert):
         raise HTTPException(status_code=400, detail="Invalid request")
 
-    google_sheets_names = get_mealcount_names_google_sheets()
     keycloak_group_name, keycloak_group_members_list = (
         get_group_name_and_members_from_keycloak()
     )
     keycloak_group_members = get_group_members_in_tuple(keycloak_group_members_list)
 
-    for keycloak_member, google_sheets_name in zip(
-        keycloak_group_members, google_sheets_names
-    ):
-        if keycloak_member[1] != google_sheets_name:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Keycloak group member {keycloak_member[1]} does not match Google Sheets name {google_sheets_name}",
-            )
-
-    push_mealcount_to_google_sheets(to_insert)
     push_mealcount_to_shopping_list(
         to_insert, keycloak_group_name, keycloak_group_members
     )
-
-
-def push_mealcount_to_google_sheets(to_insert: Tuple[int, int, int, int]):
-    try:
-        googleSheets.values().update(
-            spreadsheetId=SPREADSHEET_ID,
-            range="C3:F3",
-            valueInputOption="USER_ENTERED",
-            body={"values": [list(to_insert)]},
-        ).execute()
-    except HttpError as e:
-        raise HTTPException(status_code=500, detail="Internal server Error")
 
 
 def push_mealcount_to_shopping_list(
@@ -257,53 +201,101 @@ def push_mealcount_to_shopping_list(
         print("Shopping list rejected the mealcount: ", response.status_code)
 
 
+def get_calendar_events(
+    start: datetime.datetime, end: datetime.datetime
+) -> List[icalendar.Event]:
+    """Download the calendar and return all (expanded) events overlapping [start, end)."""
+    response = requests.get(CALENDAR_URL, timeout=10)
+    response.raise_for_status()
+    calendar = icalendar.Calendar.from_ical(response.content)
+
+    return [
+        event
+        for event in recurring_ical_events.of(calendar).between(start, end)
+        if str(event.get("STATUS", "")).upper() != "CANCELLED"
+    ]
+
+
+def get_assignees(summary: str) -> List[str]:
+    """Names in front of the colon, e.g. "Jonas, Dorian: Bad" -> ["Jonas", "Dorian"]."""
+    if ":" not in summary:
+        return []
+    names = summary.split(":", 1)[0]
+    return [name.strip() for name in names.split(",") if name.strip()]
+
+
+def is_all_day(event: icalendar.Event) -> bool:
+    start = event["DTSTART"].dt
+    return isinstance(start, datetime.date) and not isinstance(
+        start, datetime.datetime
+    )
+
+
+def create_alarm(
+    description: str, trigger: datetime.timedelta, related_to_end: bool = False
+) -> icalendar.Alarm:
+    alarm = icalendar.Alarm()
+    alarm.add("ACTION", "DISPLAY")
+    alarm.add("DESCRIPTION", description)
+    alarm.add(
+        "TRIGGER", trigger, parameters={"RELATED": "END"} if related_to_end else {}
+    )
+    return alarm
+
+
 @app.get("/events/reminder.ics")
-def events_ical(_: Annotated[str, Depends(tokenScheme)]) -> str:
-    morning = datetime.datetime.now().astimezone() - datetime.timedelta(days=3)
-    evening = datetime.datetime.now().astimezone() + datetime.timedelta(days=3)
+def events_ical(
+    _: Annotated[str, Depends(tokenScheme)],
+    name: str | None = None,
+) -> Response:
+    """Calendar feed with a reminder one day before each event.
 
-    events = googleCalendar.list(
-        calendarId=CALENDAR_ID,
-        singleEvents=True,
-        timeMin=morning.isoformat(),
-        timeMax=evening.isoformat(),
-    ).execute()
+    If name is given, only events assigned to that person are included."""
+    now = datetime.datetime.now().astimezone()
+    events = get_calendar_events(
+        now - datetime.timedelta(days=7), now + datetime.timedelta(days=60)
+    )
 
-    ical = ics.icalendar.Calendar()
-    for event in events["items"]:
-        if "date" not in event["start"] or "date" not in event["end"]:
+    calendar = icalendar.Calendar()
+    calendar.add("PRODID", "-//WG-Display//Reminders//DE")
+    calendar.add("VERSION", "2.0")
+
+    for event in events:
+        assignees = get_assignees(str(event.get("SUMMARY", "")))
+        if name is not None and name.casefold() not in (
+            assignee.casefold() for assignee in assignees
+        ):
             continue
 
-        start = datetime.datetime.strptime(event["start"]["date"], "%Y-%m-%d")
-        end = datetime.datetime.strptime(
-            event["end"]["date"], "%Y-%m-%d"
-        ) - datetime.timedelta(days=2)
+        # Every occurrence becomes a standalone event: unique UID, no RECURRENCE-ID
+        # (its master event is not part of this feed)
+        recurrence_id = event.pop("RECURRENCE-ID", None)
+        if recurrence_id is not None:
+            event["UID"] = f"{event['UID']}_{recurrence_id.to_ical().decode()}"
 
-        print(
-            "{}({}) - {}({}): {}".format(
-                start,
-                event["start"]["date"],
-                end,
-                event["end"]["date"],
-                event["summary"],
+        # Replace the feed's own alarms with our reminders
+        event.subcomponents = [
+            component
+            for component in event.subcomponents
+            if not isinstance(component, icalendar.Alarm)
+        ]
+        description = event.get("SUMMARY", "Reminder")
+
+        # One day before the start
+        event.add_component(create_alarm(description, datetime.timedelta(days=-1)))
+
+        # On the last day, in case the chore is not done yet. DTEND of an all-day
+        # event is the midnight after its last day, so -14h is 10:00 on the last day.
+        if is_all_day(event):
+            event.add_component(
+                create_alarm(
+                    description, datetime.timedelta(hours=-14), related_to_end=True
+                )
             )
-        )
 
-        alarmTime = datetime.timedelta(days=-1)
-        alarm = ics.alarm.DisplayAlarm(trigger=alarmTime)
+        calendar.add_component(event)
 
-        ical_event = ics.icalendar.Event(
-            uid=event["id"],
-            name=event["summary"],
-            begin=start,
-            end=end,
-            alarms=[alarm],
-        )
-        ical_event.make_all_day()
-
-        ical.events.add(ical_event)
-
-    return Response(ical.serialize())
+    return Response(calendar.to_ical(), media_type="text/calendar")
 
 
 class EventsResponse(BaseModel):
@@ -320,22 +312,14 @@ def get_event_names() -> List[str]:
     morning = datetime.datetime.now().astimezone().replace(hour=12, minute=0, second=0)
     evening = datetime.datetime.now().astimezone().replace(hour=13, minute=0, second=0)
 
-    events = googleCalendar.list(
-        calendarId=CALENDAR_ID,
-        singleEvents=True,
-        timeMin=morning.isoformat(),
-        timeMax=evening.isoformat(),
-    ).execute()
-
     eventNames = []
 
-    for event in events["items"]:
-        # print("{}-{}: {}".format(event["start"]["date"], event["end"]["date"] , event["summary"]))
-        eventName = event["summary"]
+    for event in get_calendar_events(morning, evening):
+        eventName = str(event.get("SUMMARY", ""))
 
         if ":" in eventName:
-            parts = eventName.split(":")
-            eventName = f"{parts[1].strip()}: {parts[0].strip()}"
+            names, task = eventName.split(":", 1)
+            eventName = f"{task.strip()}: {names.strip()}"
 
         eventNames.append(eventName)
 
